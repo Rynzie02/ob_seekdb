@@ -445,6 +445,10 @@ const char *ObITask::ObITaskTypeStr[] = {
   "DIRECT_LOAD_COMPACT_SSTABLE_CLEAR",
   "DIRECT_LOAD_INC_MAJOR_UPDATE_SS_INC_MAJOR",
   "SS_INC_MAJOR_TRANSFER_BACKFILL_TX",
+  "DDL_FORK_PREPARE",
+  "DDL_FORK_REUSE",
+  "DDL_FORK_REWRITE",
+  "DDL_FORK_MERGE",
   "MAX"
 };
 
@@ -719,16 +723,6 @@ ObIDag::ObIDag(const ObDagType::ObDagTypeEnum type)
 ObIDag::~ObIDag()
 {
   reset();
-}
-
-OB_INLINE bool ObIDag::inner_check_can_retry()
-{
-  bool bret = false;
-  if (running_times_ < max_retry_times_) {
-    running_times_++;
-    bret = true;
-  }
-  return bret;
 }
 
 bool ObIDag::check_can_retry()

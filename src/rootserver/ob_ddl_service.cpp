@@ -16,7 +16,11 @@
 
 #define USING_LOG_PREFIX RS
 
+#include <algorithm>
+
 #include "ob_ddl_service.h"
+#include "share/ob_ddl_common.h"
+#include "share/inner_table/ob_inner_table_schema_constants.h"
 #include "share/schema/ob_schema_printer.h"
 #include "share/schema/ob_schema_service_sql_impl.h"
 #include "share/ob_tablet_autoincrement_service.h"
@@ -25,6 +29,7 @@
 #include "share/sequence/ob_sequence_ddl_proxy.h"
 #include "share/ob_global_stat_proxy.h"
 #include "share/ob_service_epoch_proxy.h"
+#include "share/ob_fork_table_util.h"
 #include "rootserver/standby/ob_standby_service.h" // ObStandbyService
 #include "sql/resolver/ddl/ob_ddl_resolver.h"
 #include "sql/resolver/expr/ob_raw_expr_modify_column_name.h"
@@ -84,6 +89,10 @@
 #include "share/ob_license_utils.h"
 #include "share/ob_domain_index_builder_util.h"
 #include "rootserver/ob_objpriv_mysql_ddl_service.h"
+#include "rootserver/ob_rs_async_rpc_proxy.h"
+#include "share/location_cache/ob_location_service.h"
+#include "share/tablet/ob_tablet_to_ls_operator.h"
+#include "share/ob_autoincrement_service.h"
 
 namespace oceanbase
 {
@@ -2226,12 +2235,15 @@ int ObDDLService::create_tablets_in_trans_(ObIArray<ObTableSchema> &table_schema
                                            ObDDLOperator &ddl_operator,
                                            ObMySQLTransaction &trans,
                                            ObSchemaGetterGuard &schema_guard,
-                                           const uint64_t tenant_data_version)
+                                           const uint64_t tenant_data_version,
+                                           const share::ObForkTableInfo &fork_table_info)
 {
   int ret = OB_SUCCESS;
   SCN frozen_scn;
   share::schema::ObTableSchema *first_table = nullptr;
   uint64_t tenant_id = OB_INVALID_ID;
+  bool need_create_empty_major = true;
+  ObArray<share::ObForkTableInfo> fork_table_infos;
   if (table_schemas.count() <= 0) {
     ret = OB_INVALID_ARGUMENT;
     LOG_WARN("table_schemas should not be emtpy", KR(ret), K(table_schemas.count()));
@@ -2247,21 +2259,42 @@ int ObDDLService::create_tablets_in_trans_(ObIArray<ObTableSchema> &table_schema
   } else if (OB_FAIL(ObMajorFreezeHelper::get_frozen_scn(tenant_id, frozen_scn))) {
     LOG_WARN("failed to get frozen status for create tablet", KR(ret), K(tenant_id));
   } else {
-    ObTableCreator table_creator(
-                   tenant_id,
-                   frozen_scn,
-                   trans);
+    ObTableCreator table_creator(tenant_id, frozen_scn, trans);
     ObNewTableTabletAllocator new_table_tablet_allocator(
                               tenant_id,
                               schema_guard,
                               sql_proxy_);
     common::ObArray<share::ObLSID> ls_id_array;
     const ObTablegroupSchema *data_tablegroup_schema = NULL; // keep NULL if no tablegroup
-    if (OB_FAIL(table_creator.init(true/*need_tablet_cnt_check*/))) {
-      LOG_WARN("fail to init table creator", KR(ret));
-    } else if (OB_FAIL(new_table_tablet_allocator.init())) {
+
+    if (OB_FAIL(new_table_tablet_allocator.init())) {
       LOG_WARN("fail to init new table tablet allocator", KR(ret));
-    } else if (OB_INVALID_ID != first_table->get_tablegroup_id()) {
+    } else if (fork_table_info.is_valid()) {
+      common::ObArray<uint64_t> dest_table_ids;
+      for (int64_t i = 0; OB_SUCC(ret) && i < table_schemas.count(); ++i) {
+        const uint64_t table_id = table_schemas.at(i).get_table_id();
+        if (OB_FAIL(dest_table_ids.push_back(table_id))) {
+          LOG_WARN("failed to push back dest table id", KR(ret), K(table_id));
+        }
+      }
+      if (OB_SUCC(ret)) {
+        // sort dest_table_ids to ensure the order of src_table_ids is the same as dest_table_ids
+        std::sort(dest_table_ids.begin(), dest_table_ids.end());
+        if (OB_FAIL(table_creator.init_with_fork_table_info(
+                  fork_table_info,
+                  dest_table_ids,
+                  schema_guard,
+                  true/*need_tablet_cnt_check*/))) {
+        LOG_WARN("fail to init table creator with fork table info", KR(ret), K(fork_table_info), K(dest_table_ids));
+        } else {
+          need_create_empty_major = false;
+        }
+      }
+    } else if (OB_FAIL(table_creator.init(true/*need_tablet_cnt_check*/))) {
+      LOG_WARN("fail to init table creator", KR(ret));
+    }
+
+    if (OB_SUCC(ret) && OB_INVALID_ID != first_table->get_tablegroup_id()) {
       if (OB_FAIL(schema_guard.get_tablegroup_schema(
           first_table->get_tenant_id(),
           first_table->get_tablegroup_id(),
@@ -2281,7 +2314,7 @@ int ObDDLService::create_tablets_in_trans_(ObIArray<ObTableSchema> &table_schema
       const int64_t table_id = this_table.get_table_id();
       if (!this_table.has_tablet()) {
       } else if (!this_table.is_global_index_table()) {
-        if (OB_FAIL(schemas.push_back(&this_table)) || OB_FAIL(need_create_empty_majors.push_back(true))) {
+        if (OB_FAIL(schemas.push_back(&this_table)) || OB_FAIL(need_create_empty_majors.push_back(need_create_empty_major))) {
           LOG_WARN("failed to push_back", KR(ret), K(this_table));
         }
       } else {
@@ -2294,7 +2327,8 @@ int ObDDLService::create_tablets_in_trans_(ObIArray<ObTableSchema> &table_schema
             this_table,
             ls_id_array,
             tenant_data_version,
-            true /*need_create_empty_major_sstable*/))) {
+            need_create_empty_major /*need_create_empty_major_sstable*/,
+            &schema_guard))) {
           LOG_WARN("create table partitions failed", KR(ret), K(this_table));
         }
       }
@@ -2322,9 +2356,10 @@ int ObDDLService::create_tablets_in_trans_(ObIArray<ObTableSchema> &table_schema
             schemas,
             ls_id_array,
             tenant_data_version,
-            need_create_empty_majors/*need_create_empty_major_sstable*/))) {
-      LOG_WARN("create table partitions failed", KR(ret), KPC(first_table),
-           K(last_schema_version));
+            need_create_empty_majors,
+            false,
+            &schema_guard))) {
+      LOG_WARN("create table partitions failed", KR(ret), KPC(first_table), K(last_schema_version));
     } else if (OB_FAIL(table_creator.execute())) {
       LOG_WARN("execute create partition failed", KR(ret));
     }
@@ -7195,7 +7230,11 @@ int ObDDLService::generate_aux_index_schema_(
       index_schema.set_in_offline_ddl_white_list(true);
       nonconst_data_schema.set_in_offline_ddl_white_list(true);
     }
-
+    // create empty major for table 3,4
+    if (OB_FAIL(ret)) {
+    } else if (index_schema.is_vec_delta_buffer_type() || index_schema.is_hybrid_vec_index_log_type() || index_schema.is_vec_index_id_type()) {
+      index_schema.set_index_status(INDEX_STATUS_AVAILABLE);
+    }
     // for post-create hybrid vector index
     if (OB_FAIL(ret)) {
     } else if (gen_columns.empty()) {
@@ -7279,7 +7318,7 @@ int ObDDLService::create_aux_index_task_(
                                &create_index_arg,
                                parent_task_id);
     param.tenant_data_version_ = tenant_data_version;
-    param.ddl_need_retry_at_executor_ = share::schema::is_rowkey_doc_aux(create_index_arg.index_type_)
+    param.ddl_need_retry_at_executor_ = (share::schema::is_rowkey_doc_aux(create_index_arg.index_type_) || share::schema::is_vec_rowkey_vid_type(create_index_arg.index_type_))
                                         && !create_index_arg.is_offline_rebuild_;
     param.new_snapshot_version_ = snapshot_version;
     if (OB_FAIL(ObSysDDLSchedulerUtil::create_ddl_task(param, trans, task_record))) {
@@ -7316,6 +7355,8 @@ int ObDDLService::create_aux_index(
     ObSEArray<ObColumnSchemaV2 *, 1> gen_columns;
     ObArenaAllocator allocator(lib::ObLabel("DdlTaskTmp"));
     ObDDLTaskRecord task_record;
+    ObDDLOperator ddl_operator(*schema_service_, *sql_proxy_);
+
     if (!arg.is_valid()) {
       ret = OB_INVALID_ARGUMENT;
       LOG_WARN("invalid argument", K(ret), K(arg));
@@ -7385,6 +7426,9 @@ int ObDDLService::create_aux_index(
         result.schema_generated_ = true;
         result.aux_table_id_ = index_table_id;
         result.ddl_task_id_ = OB_INVALID_ID; // no need to wait task
+      } else if (idx_schema->is_vec_delta_buffer_type() || idx_schema->is_hybrid_vec_index_log_type() || idx_schema->is_vec_index_id_type()) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("unexpected index status of delta buffer and index id table here", K(ret), KPC(idx_schema));
       } else { // 2. index schema exists && not available, create ddl task
         result.schema_generated_ = true;
         result.aux_table_id_ = index_table_id;
@@ -7421,6 +7465,9 @@ int ObDDLService::create_aux_index(
         LOG_WARN("failed to generate aux index schema", K(ret), K(create_index_arg));
       } else if (FALSE_IT(result.schema_generated_ = true)) {
       } else if (FALSE_IT(result.aux_table_id_ = index_schema.get_table_id())) {
+      } else if (index_schema.is_vec_delta_buffer_type() || index_schema.is_hybrid_vec_index_log_type() || index_schema.is_vec_index_id_type()) {
+        // no need to create ddl task
+        result.ddl_task_id_ = OB_INVALID_ID;
       } else if (OB_FAIL(create_aux_index_task_(data_schema,
                                                 &index_schema,
                                                 create_index_arg,
@@ -7547,6 +7594,8 @@ int ObDDLService::create_index_tablet(const ObTableSchema &index_schema,
     const uint64_t data_table_id = index_schema.get_data_table_id();
     const ObTableSchema *data_table_schema = NULL;
     const ObTablegroupSchema *data_tablegroup_schema = NULL; // keep NULL if no tablegroup
+    const bool is_vec_create_empty_major = index_schema.is_vec_delta_buffer_type() || index_schema.is_hybrid_vec_index_log_type() || index_schema.is_vec_index_id_type();
+
     if (OB_FAIL(table_creator.init(need_check_tablet_cnt))) {
       LOG_WARN("fail to init table creator", KR(ret));
     } else if (OB_FAIL(new_table_tablet_allocator.init())) {
@@ -7577,7 +7626,7 @@ int ObDDLService::create_index_tablet(const ObTableSchema &index_schema,
         ret = OB_TABLE_NOT_EXIST;
         LOG_WARN("data table schema not exists", KR(ret), K(data_table_id));
       } else if (OB_FAIL(schemas.push_back(&index_schema))
-        || OB_FAIL(need_create_empty_majors.push_back(false))) {
+        || OB_FAIL(need_create_empty_majors.push_back(false || is_vec_create_empty_major))) {
         LOG_WARN("failed to push_back", KR(ret), K(index_schema));
       } else if (OB_FAIL(new_table_tablet_allocator.prepare(trans, index_schema, data_tablegroup_schema))) {
         LOG_WARN("fail to prepare ls for index schema tablets", KR(ret));
@@ -21476,11 +21525,12 @@ int ObDDLService::reconstruct_index_schema(obrpc::ObAlterTableArg &alter_table_a
               LOG_WARN("fail to generate tablet id for hidden table", K(ret), K(new_index_schema));
             } else {
               bool is_exist = false;
+              const ObIndexStatus new_index_status = (new_index_schema.is_vec_delta_buffer_type() || new_index_schema.is_hybrid_vec_index_log_type() || new_index_schema.is_vec_index_id_type()) ? INDEX_STATUS_AVAILABLE : INDEX_STATUS_UNAVAILABLE;
               new_index_schema.set_max_used_column_id(max(
               new_index_schema.get_max_used_column_id(), hidden_table_schema.get_max_used_column_id()));
               new_index_schema.set_table_id(new_idx_tid);
               new_index_schema.set_data_table_id(hidden_table_schema.get_table_id());
-              new_index_schema.set_index_status(INDEX_STATUS_UNAVAILABLE);
+              new_index_schema.set_index_status(new_index_status);
               new_index_schema.set_tenant_id(hidden_table_schema.get_tenant_id());
               new_index_schema.set_database_id(hidden_table_schema.get_database_id());
               new_index_schema.set_table_state_flag(target_flag);
@@ -25722,7 +25772,8 @@ int ObDDLService::rebuild_table_schema_with_new_id(const ObTableSchema &orig_tab
                                                    ObSchemaService &schema_service,
                                                    ObIArray<ObTableSchema> &new_schemas,
                                                    ObArenaAllocator &allocator,
-                                                   const uint64_t define_user_id)
+                                                   const uint64_t define_user_id,
+                                                   const bool delete_unused_columns)
 {
   int ret = OB_SUCCESS;
   uint64_t orig_tid = orig_table_schema.get_table_id();
@@ -25733,10 +25784,11 @@ int ObDDLService::rebuild_table_schema_with_new_id(const ObTableSchema &orig_tab
   bool is_oracle_mode = false;
   if (OB_FAIL(new_table_schema.assign(orig_table_schema))) {
     LOG_WARN("fail to assign schema", K(ret));
-  } else if (OB_FAIL(delete_unused_columns_and_redistribute_schema(orig_table_schema,
-    false/*need_redistribute_column_id, to avoid column_id mismatched between data table and index ones.*/,
-    new_table_schema))) {
-    LOG_WARN("remove all unused columns internally failed", KR(ret));
+  } else if (delete_unused_columns
+             && OB_FAIL(delete_unused_columns_and_redistribute_schema(orig_table_schema,
+               false/*need_redistribute_column_id, to avoid column_id mismatched between data table and index ones.*/,
+               new_table_schema))) {
+    LOG_WARN("remove all unused columns internally failed", KR(ret), K(delete_unused_columns));
   } else if (OB_FAIL(get_tenant_schema_guard_with_version_in_inner_table(tenant_id, schema_guard))) {
     LOG_WARN("fail to get schema guard with version in inner table", K(ret), K(tenant_id));
   } else if (OB_FAIL(check_inner_stat())) {
@@ -26033,7 +26085,8 @@ int ObDDLService::create_table_like(const ObCreateTableLikeArg &arg)
                                                      *schema_service,
                                                      table_schemas,
                                                      allocator,
-                                                     arg.define_user_id_))) {
+                                                     arg.define_user_id_,
+                                                     true /* delete_unused_columns */))) {
           LOG_WARN("failed to rebuild table schema with new id", KR(ret));
         } else if (OB_FAIL(generate_object_id_for_partition_schemas(table_schemas))) {
           LOG_WARN("fail to generate object_id for partition schema", KR(ret), K(table_schemas));

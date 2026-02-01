@@ -231,6 +231,9 @@ const char *oceanbase::share::get_ddl_type(ObDDLType ddl_type)
     case ObDDLType::DDL_ALTER_COLUMN_GROUP_DELAYED:
       ret_name = "DDL_ALTER_COLUMN_GROUP_DELAYED";
       break;
+    case ObDDLType::DDL_FORK_TABLE:
+      ret_name = "DDL_FORK_TABLE";
+      break;
     default:
       break;
   }
@@ -2191,7 +2194,7 @@ int ObDDLUtil::handle_lob_columns(
     const ObDDLTableSchema &ddl_table_schema = param.ddl_table_schema_;
     const int64_t row_count = batch_rows.row_count_;
     const int64_t lob_inrow_threshold = ddl_table_schema.table_item_.lob_inrow_threshold_;
-    ObBatchSelector selector(0L, batch_rows.row_count_);
+    ObBatchSelector selector(static_cast<int64_t>(0), batch_rows.row_count_);
     ObArray<std::pair<char **, uint32_t *>> lob_cells;
     for (int64_t i = 0; OB_SUCC(ret) && i < ddl_table_schema.lob_column_idxs_.count(); i++) {
       const int64_t idx = ddl_table_schema.lob_column_idxs_.at(i);
@@ -2777,7 +2780,6 @@ int ObDDLUtil::release_snapshot(
     } else if (OB_FAIL(ObDDLUtil::get_tablet_ids(tenant_id, table_id, target_table_id, tablet_ids))) {
       LOG_WARN("failed to get tablet ids", K(ret), K(tenant_id), K(table_id), K(target_table_id));
     }
-
     if (OB_FAIL(ret)) {
     } else if (tablet_ids.count() <= 0) {
     } else if (OB_FAIL(task->batch_release_snapshot(snapshot_version, tablet_ids))) {
@@ -2951,7 +2953,7 @@ int ObDDLUtil::calc_snapshot_with_gts(
 }
 
 int ObDDLUtil::construct_domain_index_arg(const ObTableSchema *table_schema,
-    const ObTableSchema *index_schema,
+    const ObTableSchema *&index_schema,
     rootserver::ObDDLTask &task,
     ObCreateIndexArg &create_index_arg,
     ObDDLType &ddl_type)
@@ -2990,6 +2992,21 @@ int ObDDLUtil::construct_domain_index_arg(const ObTableSchema *table_schema,
   if (OB_FAIL(ret)) {
   } else if (OB_FAIL(root_service->get_ddl_service().get_tenant_schema_guard_with_version_in_inner_table(task.get_tenant_id(), new_schema_guard))) {
     LOG_WARN("failed to refresh schema guard", K(ret));
+  } else if (index_schema->is_vec_index_snapshot_data_type()) {
+    ObString domain_index_name;
+    if (OB_FAIL(ObPluginVectorIndexUtils::get_vector_index_prefix(*index_schema, domain_index_name))) {
+      LOG_WARN("failed to get domain index name", K(ret), KP(index_schema));
+    } else if (OB_FAIL(new_schema_guard.get_table_schema(index_schema->get_tenant_id(), index_schema->get_database_id(), domain_index_name, true, index_schema, create_index_arg.is_offline_rebuild_, false))) {
+      LOG_WARN("failed to get domain index schema", K(ret), K(domain_index_name));
+    } else if (OB_ISNULL(index_schema)) {
+      ret = OB_TABLE_NOT_EXIST;
+      LOG_WARN("get null domain table schema", K(ret), K(domain_index_name));
+    } else {
+      create_index_arg.index_type_ = index_schema->get_index_type();
+    }
+  }
+
+  if (OB_FAIL(ret)) {
   } else if (index_schema->is_vec_index()
              && OB_FAIL(share::ObVectorIndexUtil::get_vector_index_column_name(*table_schema, *index_schema, col_names))) {
     LOG_WARN("fail to get vector index column name", K(ret), K(index_schema));
@@ -4178,7 +4195,7 @@ int ObDDLUtil::get_ddl_tx_timeout(const int64_t tablet_count, int64_t &ddl_tx_ti
 
 int64_t ObDDLUtil::get_default_ddl_rpc_timeout()
 {
-  return min(20L * 60L * 1000L * 1000L, max(GCONF.rpc_timeout, 9 * 1000 * 1000L));
+  return min(static_cast<int64_t>(20L * 60L * 1000L * 1000L), max(GCONF.rpc_timeout, static_cast<int64_t>(9 * 1000 * 1000L)));
 }
 
 
@@ -4408,6 +4425,18 @@ int ObDDLUtil::replace_user_tenant_id(const uint64_t tenant_id, obrpc::ObCreateI
     if (is_user_tenant(create_index_arg.index_schema_.get_tenant_id())) {
       create_index_arg.index_schema_.set_tenant_id(tenant_id);
     }
+  }
+  return ret;
+}
+
+int ObDDLUtil::replace_user_tenant_id(const uint64_t tenant_id, obrpc::ObForkTableArg &fork_table_arg)
+{
+  int ret = OB_SUCCESS;
+  if (!is_user_tenant(tenant_id)) {
+    LOG_TRACE("not user tenant, no need to replace", K(tenant_id));
+  } else {
+    try_replace_user_tenant_id(tenant_id, fork_table_arg.exec_tenant_id_);
+    try_replace_user_tenant_id(tenant_id, fork_table_arg.tenant_id_);
   }
   return ret;
 }
@@ -5054,9 +5083,9 @@ int64_t ObDDLUtil::get_real_parallelism(const int64_t parallelism, const bool is
 {
   int64_t real_parallelism = 0L;
   if (is_mv_refresh) {
-    real_parallelism = std::max(2L, parallelism);
+    real_parallelism = std::max(static_cast<int64_t>(2), parallelism);
   } else {
-    real_parallelism = std::min(oceanbase::ObMacroDataSeq::MAX_PARALLEL_IDX + 1, std::max(1L, parallelism));
+    real_parallelism = std::min(oceanbase::ObMacroDataSeq::MAX_PARALLEL_IDX + 1, std::max(static_cast<int64_t>(1), parallelism));
   }
   return real_parallelism;
 }
@@ -6267,7 +6296,7 @@ int ObCheckTabletDataComplementOp::do_check_tablets_merge_status(
     rootserver::ObCheckTabletMergeStatusProxy proxy(*rpc_proxy,
         &obrpc::ObSrvRpcProxy::check_ddl_tablet_merge_status);
     obrpc::ObDDLCheckTabletMergeStatusArg arg;
-    const int64_t rpc_timeout = max(GCONF.rpc_timeout, 1000L * 1000L * 9L);
+    const int64_t rpc_timeout = max(GCONF.rpc_timeout, static_cast<int64_t>(1000L * 1000L * 9L));
 
     for (int64_t i = 0; OB_SUCC(ret) && i < tablet_ids.count(); ++i) {
       const ObTabletID &tablet_id = tablet_ids.at(i);

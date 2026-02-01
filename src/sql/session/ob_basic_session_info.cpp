@@ -2013,6 +2013,23 @@ int ObBasicSessionInfo::get_sys_variable(const ObSysVarClassType sys_var_id,
 }
 
 int ObBasicSessionInfo::get_sys_variable(const ObSysVarClassType sys_var_id,
+                                         ObBasicSysVar *&val) const
+{
+  int ret = OB_SUCCESS;
+  val = NULL;
+  if (OB_UNLIKELY(SYS_VAR_INVALID == sys_var_id)) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("invalid sys_var_id", K(ret), K(sys_var_id));
+  } else if (OB_FAIL(inner_get_sys_var(sys_var_id, val))) {
+    LOG_WARN("fail to get sys var", K(ret), K(sys_var_id));
+  } else if (OB_ISNULL(val)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("succ to get sys var, but sys var is NULL", K(ret), K(sys_var_id));
+  }
+  return ret;
+}
+
+int ObBasicSessionInfo::get_sys_variable(const ObSysVarClassType sys_var_id,
                                          common::ObString &val) const
 {
   int ret = OB_SUCCESS;
@@ -2111,7 +2128,7 @@ int ObBasicSessionInfo::set_cur_phy_plan(const ObPhysicalPlan *cur_phy_plan)
       di->get_ash_stat().plan_id_ = plan_id_;
       di->get_ash_stat().plan_hash_ = plan_hash_;
       MEMMOVE(di->get_ash_stat().sql_id_, sql_id_,
-          min(sizeof(di->get_ash_stat().sql_id_), sizeof(sql_id_)));
+          min(static_cast<int64_t>(sizeof(di->get_ash_stat().sql_id_)), static_cast<int64_t>(sizeof(sql_id_))));
       di->get_ash_stat().fixup_last_stat(*ObCurTraceId::get_trace_id(), di->get_ash_stat().session_id_, sql_id_, plan_id_, plan_hash_, stmt_type_);
     }
   }
@@ -2124,7 +2141,7 @@ void ObBasicSessionInfo::set_ash_stat_value(ObActiveSessionStat &ash_stat)
   ash_stat.plan_id_ = plan_id_;
   ash_stat.plan_hash_ = plan_hash_;
   MEMMOVE(ash_stat.sql_id_, sql_id_,
-      min(sizeof(ash_stat.sql_id_), sizeof(sql_id_)));
+      min(static_cast<int64_t>(sizeof(ash_stat.sql_id_)), static_cast<int64_t>(sizeof(sql_id_))));
   ash_stat.tenant_id_ = tenant_id_;
   ash_stat.user_id_ = get_user_id();
   ash_stat.trace_id_ = get_current_trace_id();
@@ -2158,7 +2175,7 @@ void ObBasicSessionInfo::set_cur_sql_id(char *sql_id)
     ObDiagnosticInfo *di = ObLocalDiagnosticInfo::get();
     if (OB_NOT_NULL(di)) {
       MEMMOVE(di->get_ash_stat().sql_id_, sql_id_,
-          min(sizeof(di->get_ash_stat().sql_id_), sizeof(sql_id_)));
+          min(static_cast<int64_t>(sizeof(di->get_ash_stat().sql_id_)), static_cast<int64_t>(sizeof(sql_id_))));
       di->get_ash_stat().fixup_last_stat(*ObCurTraceId::get_trace_id(), di->get_ash_stat().session_id_, sql_id_, 0, 0, 0);
     }
   }
